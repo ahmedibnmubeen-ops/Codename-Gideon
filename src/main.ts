@@ -608,16 +608,27 @@ $<HTMLSelectElement>("#projectSel").onchange = (e) => {
 
 // Git branch of every open project: bottom-left for the active one, and in the sidebar.
 const branches = new Map<string, string>();
+// A git process costs 300+ ms on Windows, so most ticks only read .git/HEAD (microseconds); the full status (ahead/behind) runs when HEAD
+// changed or after a minute. A hidden window skips the tick. A worktree has a .git file, not a folder: its HEAD read fails and git runs every tick.
+const branchState = new Map<string, { head: string; at: number; label: string }>();
+async function branchLabel(cwd: string) {
+  const head = await invoke<string>("read_text", { path: `${cwd}/.git/HEAD` }).catch(() => null);
+  const prev = branchState.get(cwd);
+  if (head !== null && prev && prev.head === head && Date.now() - prev.at < 60_000) return prev.label;
+  const r = await invoke<{ code: number; stdout: string }>("run_cmd", { cwd, program: "git", args: ["--no-optional-locks", "status", "-sb", "-uno"], stdin: null })
+    .catch(() => ({ code: 1, stdout: "" }));
+  const line = r.code ? "" : r.stdout.split("\n")[0].replace(/^## /, "");
+  const label = line ? line.split("...")[0] + (line.match(/\[(.+)\]/) ? `  ${line.match(/\[(.+)\]/)![1]}` : "") : "";
+  branchState.set(cwd, { head: head ?? "", at: Date.now(), label });
+  return label;
+}
 async function updateBranch() {
-  await Promise.all(projects().map(async (cwd) => {
-    const r = await invoke<{ code: number; stdout: string }>("run_cmd", { cwd, program: "git", args: ["status", "-sb"], stdin: null })
-      .catch(() => ({ code: 1, stdout: "" }));
-    const head = r.code ? "" : r.stdout.split("\n")[0].replace(/^## /, "");
-    branches.set(cwd, head ? head.split("...")[0] + (head.match(/\[(.+)\]/) ? `  ${head.match(/\[(.+)\]/)![1]}` : "") : "");
-  }));
+  if (document.hidden) return;
+  const before = JSON.stringify([...branches]);
+  await Promise.all(projects().map(async (cwd) => { branches.set(cwd, await branchLabel(cwd)); }));
   const b = active();
   $("#branch").textContent = b && branches.get(b.cwd) ? "⑂ " + branches.get(b.cwd) : "";
-  renderSidebar();
+  if (JSON.stringify([...branches]) !== before) renderSidebar(); // the sidebar is rebuilt only when a label changed
 }
 setInterval(updateBranch, 15000);
 
@@ -2437,6 +2448,8 @@ function goTo(id: string) {
 // ---------- listening ports per console ----------
 const ports = new Map<string, number[]>();
 async function updatePorts() {
+  // netstat costs about 250 ms: not while the window is hidden, and not when no console runs (unless ports are still shown, to clear them).
+  if (document.hidden || (!ports.size && ![...live.values()].some((L) => L.running))) return;
   const r = await invoke<Record<string, number[]>>("console_ports").catch(() => ({} as Record<string, number[]>));
   ports.clear();
   Object.entries(r).forEach(([id, p]) => ports.set(id, p));

@@ -731,47 +731,23 @@ fn jsonl_files(dir: &Path, out: &mut Vec<PathBuf>) {
 #[tauri::command]
 pub async fn claude_usage(dirs: Vec<String>, since: String) -> Vec<UsageRow> {
     let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default();
-    let mut files = vec![];
+    let mut roots = vec![];
     for d in dirs {
         if !d.is_empty() && !scan_dir_ok(Path::new(&d)) {
             continue;
         }
-        let root = if d.is_empty() { Path::new(&home).join(".claude") } else { PathBuf::from(d) }.join("projects");
-        let mut found = vec![];
-        jsonl_files(&root, &mut found);
-        files.extend(found.into_iter().map(|f| (root.clone(), f)));
+        roots.push(if d.is_empty() { Path::new(&home).join(".claude") } else { PathBuf::from(d) }.join("projects"));
     }
-    let mut seen = HashSet::new();
-    let mut agg: HashMap<(String, String), UsageRow> = HashMap::new();
-    for (root, f) in files {
-        // The first folder under projects/ is the project; subagent logs nest deeper inside it.
-        let project = f.strip_prefix(&root).ok().and_then(|r| r.components().next())
-            .map(|c| c.as_os_str().to_string_lossy().into_owned()).unwrap_or_default();
-        let Ok(file) = std::fs::File::open(&f) else { continue };
-        for line in BufReader::new(file).lines().map_while(Result::ok) {
-            if !line.contains("\"usage\"") {
-                continue;
-            }
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
-            let day = v["timestamp"].as_str().unwrap_or("").get(..10).unwrap_or("").to_string();
-            let u = &v["message"]["usage"];
-            if day < since || !u.is_object() {
-                continue;
-            }
-            // One API response is logged once per content block; count it once (same rule as ccusage).
-            let key = format!("{}:{}", v["message"]["id"].as_str().unwrap_or(""), v["requestId"].as_str().unwrap_or(""));
-            if key != ":" && !seen.insert(key) {
-                continue;
-            }
-            let n = |k: &str| u[k].as_u64().unwrap_or(0);
-            let row = agg.entry((day.clone(), project.clone())).or_insert_with(|| UsageRow { day, project: project.clone(), ..Default::default() });
-            row.input += n("input_tokens");
-            row.output += n("output_tokens");
-            row.cache_read += n("cache_read_input_tokens");
-            row.cache_write += n("cache_creation_input_tokens");
-        }
-    }
-    agg.into_values().collect()
+    // Off the async worker: a cold scan reads transcripts for a while. Transcripts untouched since `since` are skipped and parsed ones are cached by (size, mtime).
+    tauri::async_runtime::spawn_blocking(move || {
+        static CACHES: Mutex<Option<HashMap<String, gideon_core::claudeusage::Cache>>> = Mutex::new(None);
+        let key = roots.iter().map(|r| r.to_string_lossy().into_owned()).collect::<Vec<_>>().join("|");
+        let mut g = CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let cache = g.get_or_insert_with(HashMap::new).entry(key).or_default();
+        gideon_core::claudeusage::scan_cached(&roots, &since, cache).into_iter()
+            .map(|r| UsageRow { day: r.day, project: r.project, input: r.input, output: r.output, cache_read: r.cache_read, cache_write: r.cache_write })
+            .collect()
+    }).await.unwrap_or_default()
 }
 
 // ---------- usage page: Claude Code transcripts as numbers only (no message text leaves the parser) ----------

@@ -1,0 +1,6 @@
+claude_usage;scan_all_transcripts;walk_dirs 143675
+claude_usage;scan_all_transcripts;open_files 213413
+claude_usage;scan_all_transcripts;read_lines_from_disk 1265591
+claude_usage;scan_all_transcripts;substring_filter_usage 96655
+claude_usage;scan_all_transcripts;serde_json_parse_full_line 510609
+claude_usage;scan_all_transcripts;aggregate 106185
